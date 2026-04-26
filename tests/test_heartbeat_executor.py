@@ -341,3 +341,51 @@ class TestHeartbeatExecutorCreateExecutor:
             mock_create.return_value = MagicMock()
             _ = executor.claude_executor
             mock_create.assert_called_once()
+
+
+class TestHeartbeatExecutorErrorHandling:
+    """Tests for unexpected error paths and shutdown."""
+
+    @pytest.mark.asyncio
+    async def test_execute_returns_failure_on_unexpected_exception(self, tmp_path):
+        """If the underlying executor raises, execute() must return a failure result."""
+        mock_claude_executor = MagicMock()
+        mock_claude_executor.execute = AsyncMock(side_effect=RuntimeError("kaboom"))
+
+        executor = HeartbeatExecutor(
+            config=HeartbeatConfig(),
+            working_dir=tmp_path,
+            claude_executor=mock_claude_executor,
+        )
+
+        result = await executor.execute()
+
+        assert result.success is False
+        assert result.is_ok is False
+        assert result.should_deliver is False
+        assert "kaboom" in result.error
+
+    @pytest.mark.asyncio
+    async def test_shutdown_calls_underlying_executor_shutdown(self, tmp_path):
+        """shutdown() should call the underlying ClaudeExecutor.shutdown."""
+        mock_claude_executor = MagicMock()
+        mock_claude_executor.shutdown = AsyncMock()
+
+        executor = HeartbeatExecutor(
+            config=HeartbeatConfig(),
+            working_dir=tmp_path,
+            claude_executor=mock_claude_executor,
+        )
+
+        await executor.shutdown()
+        mock_claude_executor.shutdown.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_shutdown_noop_when_no_executor_created(self, tmp_path):
+        """shutdown() should be a no-op when the lazy executor was never instantiated."""
+        executor = HeartbeatExecutor(
+            config=HeartbeatConfig(),
+            working_dir=tmp_path,
+        )
+        # Should not raise
+        await executor.shutdown()

@@ -99,6 +99,18 @@ class TestHeartbeatDeliveryTargetResolution:
 
         assert delivery.get_target_chat() == -100123456789
 
+    def test_get_target_chat_returns_none_for_invalid_target(self, caplog):
+        """Non-numeric / non-keyword targets should warn and return None."""
+        import logging
+
+        mock_send = AsyncMock()
+        delivery = HeartbeatDelivery(send_message=mock_send, target="not-a-chat-id")
+
+        with caplog.at_level(logging.WARNING, logger="herald.heartbeat.delivery"):
+            assert delivery.get_target_chat() is None
+
+        assert any("Invalid target chat ID" in r.message for r in caplog.records)
+
 
 class TestHeartbeatDeliveryDeliver:
     """Tests for the deliver method."""

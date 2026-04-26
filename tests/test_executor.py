@@ -271,6 +271,29 @@ class TestClaudeExecutor:
             assert len(executor._clients) == 0
 
     @pytest.mark.asyncio
+    async def test_shutdown_logs_warning_when_disconnect_raises(self, executor, caplog):
+        """Shutdown should log a warning but not raise when disconnect throws."""
+        with patch("herald.executor.ClaudeSDKClient") as mock_client_class:
+            mock_client = AsyncMock()
+            mock_client.connect = AsyncMock()
+            mock_client.disconnect = AsyncMock(side_effect=RuntimeError("boom"))
+            mock_client.query = AsyncMock()
+
+            async def mock_receive():
+                yield _make_result("Response")
+
+            mock_client.receive_messages = mock_receive
+            mock_client_class.return_value = mock_client
+
+            await executor.execute("Hi", chat_id=42)
+
+            with caplog.at_level(logging.WARNING, logger="herald.executor"):
+                await executor.shutdown()
+
+            assert any("Error disconnecting client" in r.message for r in caplog.records)
+            assert executor._clients == {}
+
+    @pytest.mark.asyncio
     async def test_execute_handles_error_gracefully(self, executor):
         """Should return error result when SDK throws."""
         with patch("herald.executor.ClaudeSDKClient") as mock_client_class:
@@ -397,6 +420,17 @@ class TestMemoryLoading:
         assert "## Pending" not in context
         assert "## Learnings" in context
         assert "Actual content" in context
+
+    def test_load_memory_returns_empty_when_all_files_blank(self, tmp_path):
+        """Memory dir exists but all priority files are empty -> return empty string."""
+        memory_dir = tmp_path / "memory"
+        memory_dir.mkdir()
+        (memory_dir / "pending.md").write_text("   ")
+        (memory_dir / "learnings.md").write_text("")
+        (memory_dir / "observations.md").write_text("\n\n")
+
+        executor = ClaudeExecutor(working_dir=tmp_path, memory_path=memory_dir)
+        assert executor._load_memory_context() == ""
 
     def test_load_memory_handles_missing_files_gracefully(self, tmp_path):
         """Should handle missing individual files gracefully."""
