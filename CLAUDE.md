@@ -46,6 +46,23 @@ uv run uvicorn herald.webhook:create_app --factory --reload --port 8080  # Dev s
 - Integration tests for webhook handler with mocked executor
 - Manual testing via Telegram after tunnel setup
 
+## Coverage Rule (MANDATORY)
+
+**100% line coverage of `src/herald` is REQUIRED.** This is enforced via
+`pytest --cov-fail-under=100` configured in `pyproject.toml`. The full suite
+will fail (exit non-zero) if any line is uncovered.
+
+When you change or add code:
+
+1. Add or extend tests so every new branch is exercised.
+2. Run `uv run pytest` locally before claiming work is done — coverage failure
+   counts as a failed quality gate.
+3. If a line is genuinely unreachable, delete it. Only fall back to a narrowly
+   scoped `# pragma: no cover` comment when the code must remain (e.g. defensive
+   guards on third-party APIs) and explain why in the same line.
+4. Do NOT lower the threshold (`fail_under`/`--cov-fail-under`) under any
+   circumstance — fix the tests instead.
+
 ## Gotchas
 
 - `executor.py` manages one SDK client per `chat_id` with per-chat locks — concurrent messages to the same chat are serialized

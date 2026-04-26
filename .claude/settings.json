@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+  "hooks": {
+    "Stop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if git -C \"$CLAUDE_PROJECT_DIR\" diff --quiet -- src tests pyproject.toml && git -C \"$CLAUDE_PROJECT_DIR\" diff --cached --quiet -- src tests pyproject.toml; then exit 0; fi; uv --project \"$CLAUDE_PROJECT_DIR\" run pytest --quiet --no-header 2>&1 | tail -3"
+          }
+        ]
+      }
+    ]
+  }
+}

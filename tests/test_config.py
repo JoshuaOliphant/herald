@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 from unittest.mock import patch
 
-from herald.config import Settings
+from herald.config import Settings, get_settings
 
 
 class TestSettings:
@@ -189,3 +189,129 @@ class TestModelAndAgentTeamsSettings:
             agent_teams=True,
         )
         assert settings.agent_teams is True
+
+
+class TestWebhookURL:
+    """Tests for webhook_url property."""
+
+    def test_webhook_url_includes_port_and_path(self, tmp_path):
+        """webhook_url should combine host port and webhook_path."""
+        settings = Settings(
+            telegram_bot_token="test_token",
+            allowed_telegram_user_ids=[123],
+            second_brain_path=tmp_path,
+            port=9090,
+            webhook_path="/custom",
+        )
+        assert settings.webhook_url == "https://localhost:9090/custom"
+
+
+class TestHeartbeatFilePath:
+    """Tests for heartbeat_file_path property."""
+
+    def test_explicit_heartbeat_file(self, tmp_path):
+        """Should return explicit heartbeat_file when set."""
+        explicit = tmp_path / "my_heartbeat.md"
+        explicit.write_text("anything")
+        settings = Settings(
+            telegram_bot_token="test_token",
+            allowed_telegram_user_ids=[123],
+            second_brain_path=tmp_path,
+            heartbeat_file=explicit,
+        )
+        assert settings.heartbeat_file_path == explicit
+
+    def test_default_heartbeat_file_when_exists(self, tmp_path):
+        """Should default to HEARTBEAT.md in second_brain_path when present."""
+        default = tmp_path / "HEARTBEAT.md"
+        default.write_text("checklist")
+        settings = Settings(
+            telegram_bot_token="test_token",
+            allowed_telegram_user_ids=[123],
+            second_brain_path=tmp_path,
+        )
+        assert settings.heartbeat_file_path == default
+
+    def test_heartbeat_file_none_when_default_missing(self, tmp_path):
+        """Should return None when neither override nor default exists."""
+        settings = Settings(
+            telegram_bot_token="test_token",
+            allowed_telegram_user_ids=[123],
+            second_brain_path=tmp_path,
+        )
+        assert settings.heartbeat_file_path is None
+
+
+class TestGetHeartbeatConfig:
+    """Tests for get_heartbeat_config builder."""
+
+    def test_build_with_inline_prompt(self, tmp_path):
+        """Should pass through inline prompt and other heartbeat settings."""
+        settings = Settings(
+            telegram_bot_token="test_token",
+            allowed_telegram_user_ids=[123],
+            second_brain_path=tmp_path,
+            heartbeat_enabled=True,
+            heartbeat_every="15m",
+            heartbeat_prompt="Inline prompt",
+            heartbeat_target="42",
+            heartbeat_active_hours="08:00-22:00",
+            heartbeat_ack_max_chars=500,
+            heartbeat_timezone="UTC",
+            heartbeat_model="claude-haiku-4-5",
+        )
+        config = settings.get_heartbeat_config()
+        assert config.enabled is True
+        assert config.prompt == "Inline prompt"
+        assert config.target == "42"
+        assert config.active_hours == "08:00-22:00"
+        assert config.ack_max_chars == 500
+        assert config.timezone == "UTC"
+        assert config.model == "claude-haiku-4-5"
+
+    def test_build_loads_prompt_from_file(self, tmp_path):
+        """Should read heartbeat_prompt_file when it exists, overriding inline prompt."""
+        prompt_file = tmp_path / "prompt.txt"
+        prompt_file.write_text("File-based prompt content")
+        settings = Settings(
+            telegram_bot_token="test_token",
+            allowed_telegram_user_ids=[123],
+            second_brain_path=tmp_path,
+            heartbeat_prompt="ignored inline",
+            heartbeat_prompt_file=prompt_file,
+        )
+        config = settings.get_heartbeat_config()
+        assert config.prompt == "File-based prompt content"
+
+    def test_build_warns_when_prompt_file_missing(self, tmp_path, caplog):
+        """Should warn but not raise when heartbeat_prompt_file does not exist."""
+        missing = tmp_path / "missing.txt"
+        settings = Settings(
+            telegram_bot_token="test_token",
+            allowed_telegram_user_ids=[123],
+            second_brain_path=tmp_path,
+            heartbeat_prompt="fallback",
+            heartbeat_prompt_file=missing,
+        )
+        import logging
+
+        with caplog.at_level(logging.WARNING, logger="herald.config"):
+            config = settings.get_heartbeat_config()
+
+        # Falls back to inline prompt when file is missing
+        assert config.prompt == "fallback"
+        assert any("not found" in r.message for r in caplog.records)
+
+
+class TestGetSettings:
+    """Tests for the get_settings factory function."""
+
+    def test_get_settings_returns_settings_instance(self, tmp_path, monkeypatch):
+        """get_settings should construct and return a Settings instance."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "abc")
+        monkeypatch.setenv("ALLOWED_TELEGRAM_USER_IDS", "123")
+        settings = get_settings()
+        assert isinstance(settings, Settings)
+        assert settings.telegram_bot_token == "abc"
+        assert settings.allowed_telegram_user_ids == [123]

@@ -100,3 +100,8 @@ class TestParseInterval:
         """Test parsing durations with spaces between components."""
         result = parse_interval("2h 30m")
         assert result == timedelta(hours=2, minutes=30)
+
+    def test_parse_repeated_unit_accumulates(self):
+        """Same unit appearing twice should accumulate (e.g., 30m30m -> 60 min)."""
+        result = parse_interval("30m30m")
+        assert result == timedelta(minutes=60)

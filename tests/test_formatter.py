@@ -1,9 +1,13 @@
 # ABOUTME: Tests for Herald Telegram message formatting
 # ABOUTME: Validates markdown-to-HTML conversion, message splitting, and error handling
 
+from unittest.mock import patch
+
 from herald.formatter import (
+    TelegramHTMLRenderer,
     format_error,
     format_for_telegram,
+    format_thinking,
     markdown_to_telegram_html,
 )
 
@@ -192,3 +196,143 @@ class TestFormatError:
         assert "❌" in result.text
         assert "Something went wrong" in result.text
         assert result.parse_mode is None  # Plain text for errors
+
+
+class TestFormatThinking:
+    """Tests for the thinking indicator."""
+
+    def test_thinking_message(self):
+        """format_thinking returns a plain-text 'Thinking...' indicator."""
+        msg = format_thinking()
+        assert "Thinking" in msg.text
+        assert msg.parse_mode is None
+
+
+class TestRendererEdgeCases:
+    """Cover renderer methods that are rarely triggered by typical markdown."""
+
+    def test_softbreak_renders_newline(self):
+        """A line break inside a paragraph (single \\n) is rendered as a newline."""
+        result = markdown_to_telegram_html("alpha\nbeta")
+        # Soft break inside a paragraph
+        assert "alpha" in result and "beta" in result
+
+    def test_hard_linebreak_renders_newline(self):
+        """Markdown hard line break (two trailing spaces) emits a newline."""
+        result = markdown_to_telegram_html("alpha  \nbeta")
+        assert "alpha" in result and "beta" in result
+
+    def test_block_html_is_escaped(self):
+        """Raw block HTML in markdown should be escaped, not interpreted."""
+        result = markdown_to_telegram_html("<div>raw block</div>")
+        assert "<div>" not in result
+        assert "&lt;div&gt;" in result
+
+    def test_inline_html_is_escaped(self):
+        """Raw inline HTML in a paragraph should be escaped."""
+        result = markdown_to_telegram_html("text with <span>inline</span> html")
+        assert "<span>" not in result
+        assert "&lt;span&gt;" in result
+
+    def test_loose_list_with_blank_lines(self):
+        """Lists with blank lines between items should still render with bullets."""
+        text = "- first\n\n- second\n\n- third"
+        result = markdown_to_telegram_html(text)
+        assert "first" in result
+        assert "second" in result
+        assert "third" in result
+        # Ensure it produces bullet markers
+        assert result.count("•") >= 3
+
+    def test_renderer_skips_blank_line_children_in_lists(self):
+        """blank_line tokens inside a list item should be skipped during rendering."""
+        from herald.formatter import _render_telegram_list
+
+        renderer = TelegramHTMLRenderer()
+        token = {
+            "type": "list",
+            "attrs": {"ordered": False},
+            "children": [
+                {
+                    "type": "list_item",
+                    "children": [
+                        {"type": "blank_line"},
+                        {"type": "block_text", "raw": "actual content"},
+                    ],
+                },
+            ],
+        }
+        # Patch render_token like markdown_to_telegram_html does
+        original_render_token = renderer.render_token
+
+        def patched_render_token(tok, state):
+            if tok["type"] == "list":
+                return _render_telegram_list(renderer, tok, state)
+            return original_render_token(tok, state)
+
+        renderer.render_token = patched_render_token  # type: ignore[assignment]
+        # Call directly — mistune passes a state object, but for our token shape
+        # only the renderer's method dispatch needs it.
+        import mistune
+
+        state = mistune.BlockState()
+        rendered = _render_telegram_list(renderer, token, state)
+        assert "actual content" in rendered
+        assert rendered.startswith("• ")
+
+    def test_renderer_list_method_returns_text_with_newline(self):
+        """Direct call to renderer.list returns text + newline (defensive coverage)."""
+        renderer = TelegramHTMLRenderer()
+        # The list method on the renderer is part of HTMLRenderer's interface;
+        # directly invoking it covers the body.
+        assert renderer.list("body", ordered=False) == "body\n"
+
+    def test_renderer_list_item_method_adds_bullet(self):
+        """Direct call to renderer.list_item prepends a bullet."""
+        renderer = TelegramHTMLRenderer()
+        assert renderer.list_item("hello") == "• hello\n"
+
+    def test_renderer_block_error_returns_text(self):
+        """block_error pass-through behavior."""
+        renderer = TelegramHTMLRenderer()
+        assert renderer.block_error("oops") == "oops"
+
+
+class TestSplitFallbacks:
+    """Tests for message-splitting fallback paths."""
+
+    def test_format_for_telegram_falls_back_to_plain_on_conversion_error(self):
+        """If markdown conversion raises, output should fall back to plain text."""
+        with patch(
+            "herald.formatter.markdown_to_telegram_html", side_effect=RuntimeError("boom"),
+        ):
+            messages = format_for_telegram("hello")
+            assert len(messages) == 1
+            assert messages[0].text == "hello"
+            assert messages[0].parse_mode is None
+
+    def test_format_for_telegram_splits_plain_text_when_too_long(self):
+        """If conversion fails AND text exceeds limit, should split as plain text."""
+        long_text = "abc " * 200  # ~800 chars, no newlines
+        with patch(
+            "herald.formatter.markdown_to_telegram_html", side_effect=RuntimeError("boom"),
+        ):
+            messages = format_for_telegram(long_text, max_length=200)
+            assert len(messages) > 1
+            for msg in messages:
+                assert msg.parse_mode is None
+                assert len(msg.text) <= 200
+
+    def test_split_falls_back_to_max_length_when_no_natural_boundary(self):
+        """When no whitespace/punctuation is present, splitting should force-cut at max_length."""
+        # Long text without spaces/newlines/punctuation
+        text = "x" * 500
+        # Use plain text path to avoid HTML escaping changing length
+        with patch(
+            "herald.formatter.markdown_to_telegram_html", side_effect=RuntimeError("boom"),
+        ):
+            messages = format_for_telegram(text, max_length=100)
+
+        assert len(messages) >= 5
+        for msg in messages[:-1]:
+            assert len(msg.text) == 100

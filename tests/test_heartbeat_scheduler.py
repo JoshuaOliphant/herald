@@ -2,6 +2,7 @@
 # ABOUTME: Tests periodic execution, active hours checking, and lifecycle management
 
 import asyncio
+import contextlib
 from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -452,3 +453,193 @@ class TestHeartbeatSchedulerErrorHandling:
 
         # Should have attempted multiple times
         assert mock_executor.execute.call_count >= 2
+
+    @pytest.mark.asyncio
+    async def test_logs_failure_when_result_unsuccessful(self, caplog):
+        """An unsuccessful HeartbeatResult should log an error and skip alert."""
+        import logging
+
+        config = HeartbeatConfig(enabled=True, every="1h")
+        mock_executor = MagicMock()
+        mock_executor.execute = AsyncMock(
+            return_value=HeartbeatResult(
+                success=False,
+                content="",
+                should_deliver=False,
+                is_ok=False,
+                error="boom",
+            ),
+        )
+        on_alert = AsyncMock()
+
+        scheduler = HeartbeatScheduler(
+            config=config, executor=mock_executor, on_alert=on_alert,
+        )
+
+        with caplog.at_level(logging.ERROR, logger="herald.heartbeat.scheduler"):
+            await scheduler.trigger()
+
+        assert any("Heartbeat execution failed" in r.message for r in caplog.records)
+        on_alert.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_logs_completion_for_unmatched_states(self, caplog):
+        """When result is not OK, not delivered, just log a completion message."""
+        import logging
+
+        config = HeartbeatConfig(enabled=True, every="1h")
+        mock_executor = MagicMock()
+        mock_executor.execute = AsyncMock(
+            return_value=HeartbeatResult(
+                success=True,
+                content="meh",
+                should_deliver=False,
+                is_ok=False,
+            ),
+        )
+
+        scheduler = HeartbeatScheduler(config=config, executor=mock_executor)
+
+        with caplog.at_level(logging.INFO, logger="herald.heartbeat.scheduler"):
+            await scheduler.trigger()
+
+        assert any("Heartbeat complete" in r.message for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_swallows_unexpected_exception_in_execute_heartbeat(self, caplog):
+        """Unexpected exceptions during execution should be logged, not raised."""
+        import logging
+
+        config = HeartbeatConfig(enabled=True, every="1h")
+        mock_executor = MagicMock()
+        mock_executor.execute = AsyncMock(side_effect=RuntimeError("oops"))
+
+        scheduler = HeartbeatScheduler(config=config, executor=mock_executor)
+
+        with caplog.at_level(logging.ERROR, logger="herald.heartbeat.scheduler"):
+            await scheduler.trigger()
+
+        assert any(
+            "Unexpected error in heartbeat execution" in r.message for r in caplog.records
+        )
+
+
+class TestHeartbeatSchedulerStartTwice:
+    """Tests for guarding against double-start of the scheduler."""
+
+    @pytest.mark.asyncio
+    async def test_start_warns_when_already_running(self, caplog):
+        """Calling start() twice should log a warning and keep the same task."""
+        import logging
+
+        config = HeartbeatConfig(enabled=True, every="1h")
+        mock_executor = MagicMock()
+        mock_executor.execute = AsyncMock(
+            return_value=HeartbeatResult(
+                success=True, content="OK", should_deliver=False, is_ok=True,
+            ),
+        )
+
+        scheduler = HeartbeatScheduler(config=config, executor=mock_executor)
+        scheduler.start()
+        original_task = scheduler._task
+
+        with caplog.at_level(logging.WARNING, logger="herald.heartbeat.scheduler"):
+            scheduler.start()
+
+        try:
+            assert scheduler._task is original_task
+            assert any("already running" in r.message for r in caplog.records)
+        finally:
+            await scheduler.stop()
+
+
+class TestHeartbeatSchedulerTaskDoneCallback:
+    """Tests for the _on_task_done static method."""
+
+    def test_on_task_done_logs_cancelled(self, caplog):
+        """A cancelled task should be logged at INFO level."""
+        import logging
+
+        async def runner():
+            await asyncio.sleep(10)
+
+        loop = asyncio.new_event_loop()
+        try:
+            task = loop.create_task(runner())
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                loop.run_until_complete(task)
+
+            with caplog.at_level(logging.INFO, logger="herald.heartbeat.scheduler"):
+                HeartbeatScheduler._on_task_done(task)
+
+            assert any("cancelled" in r.message for r in caplog.records)
+        finally:
+            loop.close()
+
+    def test_on_task_done_logs_exception(self, caplog):
+        """A task that died with an exception should log at ERROR level."""
+        import logging
+
+        async def runner():
+            raise RuntimeError("bad thing happened")
+
+        loop = asyncio.new_event_loop()
+        try:
+            task = loop.create_task(runner())
+            with contextlib.suppress(RuntimeError):
+                loop.run_until_complete(task)
+
+            with caplog.at_level(logging.ERROR, logger="herald.heartbeat.scheduler"):
+                HeartbeatScheduler._on_task_done(task)
+
+            assert any("died with exception" in r.message for r in caplog.records)
+        finally:
+            loop.close()
+
+    def test_on_task_done_logs_unexpected_completion(self, caplog):
+        """A task that completed cleanly (without being cancelled) should log a warning."""
+        import logging
+
+        async def runner():
+            return None
+
+        loop = asyncio.new_event_loop()
+        try:
+            task = loop.create_task(runner())
+            loop.run_until_complete(task)
+
+            with caplog.at_level(logging.WARNING, logger="herald.heartbeat.scheduler"):
+                HeartbeatScheduler._on_task_done(task)
+
+            assert any("completed unexpectedly" in r.message for r in caplog.records)
+        finally:
+            loop.close()
+
+
+class TestHeartbeatSchedulerLoopExceptions:
+    """Tests for exception handling inside the long-running loop."""
+
+    @pytest.mark.asyncio
+    async def test_loop_re_raises_unexpected_exception(self, caplog):
+        """If _execute_heartbeat raises (we patch it), the loop should log and re-raise."""
+        import logging
+
+        config = HeartbeatConfig(enabled=True, every="1h")
+        mock_executor = MagicMock()
+        scheduler = HeartbeatScheduler(config=config, executor=mock_executor)
+
+        async def boom():
+            raise RuntimeError("loop crash")
+
+        scheduler._execute_heartbeat = boom  # type: ignore[assignment]
+
+        with caplog.at_level(logging.ERROR, logger="herald.heartbeat.scheduler"):
+            scheduler.start()
+            # Wait for the task to complete (with the exception)
+            assert scheduler._task is not None
+            with contextlib.suppress(RuntimeError):
+                await scheduler._task
+
+        assert any("crashed at iteration" in r.message for r in caplog.records)

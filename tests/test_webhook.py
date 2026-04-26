@@ -597,6 +597,137 @@ class TestHeartbeatContextInjection:
         prompt = mock_executor.execute.call_args.args[0]
         assert "<recent-heartbeat>" not in prompt
 
+    async def test_http_client_raises_when_not_started(self, mock_settings, mock_executor):
+        """Accessing http_client before start() should raise RuntimeError."""
+        handler = WebhookHandler(mock_settings, mock_executor)
+        with pytest.raises(RuntimeError, match="not started"):
+            _ = handler.http_client
+
+    async def test_start_initializes_http_client(self, mock_settings, mock_executor):
+        """start() should create an httpx AsyncClient."""
+        handler = WebhookHandler(mock_settings, mock_executor)
+        await handler.start()
+        try:
+            assert handler.http_client is not None
+        finally:
+            await handler.stop()
+
+    async def test_handle_update_skips_when_no_message(self, mock_settings, mock_executor):
+        """Updates without a message body should be ignored."""
+        handler = WebhookHandler(mock_settings, mock_executor)
+        handler._http_client = AsyncMock()
+        await handler.handle_update(TelegramUpdate(update_id=42))
+        mock_executor.execute.assert_not_called()
+
+    async def test_mark_processed_trims_oldest_when_full(self, mock_settings, mock_executor):
+        """Once tracked updates exceed the cap, oldest entries should be evicted."""
+        handler = WebhookHandler(mock_settings, mock_executor)
+        handler._max_tracked_updates = 2
+
+        assert handler._mark_processed(1) is True
+        assert handler._mark_processed(2) is True
+        # This insertion should evict update_id=1
+        assert handler._mark_processed(3) is True
+        assert 1 not in handler._processed_updates
+        assert 2 in handler._processed_updates
+        assert 3 in handler._processed_updates
+        # Re-processing the evicted id should now be allowed (treated as new)
+        assert handler._mark_processed(1) is True
+
+    async def test_on_activity_invoked_for_authorized_message(
+        self, mock_settings, mock_executor,
+    ):
+        """Authorized messages should trigger the on_activity callback."""
+        recorded: list[int] = []
+
+        def on_activity(chat_id: int) -> None:
+            recorded.append(chat_id)
+
+        handler = WebhookHandler(mock_settings, mock_executor, on_activity=on_activity)
+        handler._http_client = AsyncMock()
+        handler._http_client.post = AsyncMock(return_value=MagicMock(status_code=200))
+
+        await handler.handle_update(
+            TelegramUpdate(
+                update_id=900,
+                message={
+                    "from": {"id": 12345, "username": "testuser"},
+                    "chat": {"id": 12345},
+                    "text": "Hi",
+                },
+            )
+        )
+
+        assert recorded == [12345]
+
+    async def test_send_message_retries_without_parse_mode_on_html_error(
+        self, mock_settings, mock_executor,
+    ):
+        """If Telegram rejects HTML parsing, the handler retries with parse_mode=None."""
+        handler = WebhookHandler(mock_settings, mock_executor)
+        handler._http_client = AsyncMock()
+
+        bad_response = MagicMock(status_code=400, text="Bad Request: can't parse entities")
+        good_response = MagicMock(status_code=200, text="ok")
+        handler._http_client.post = AsyncMock(side_effect=[bad_response, good_response])
+
+        await handler._send_message(12345, "<b>oops", parse_mode="HTML")
+
+        assert handler._http_client.post.call_count == 2
+        retried_payload = handler._http_client.post.call_args_list[1].kwargs["json"]
+        assert "parse_mode" not in retried_payload
+
+    async def test_send_message_swallows_exceptions(self, mock_settings, mock_executor):
+        """_send_message should not propagate transport exceptions."""
+        handler = WebhookHandler(mock_settings, mock_executor)
+        handler._http_client = AsyncMock()
+        handler._http_client.post = AsyncMock(side_effect=RuntimeError("network down"))
+
+        # Should not raise
+        await handler._send_message(12345, "hello")
+
+    async def test_send_chat_action_swallows_exceptions(
+        self, mock_settings, mock_executor,
+    ):
+        """_send_chat_action should not propagate transport exceptions."""
+        handler = WebhookHandler(mock_settings, mock_executor)
+        handler._http_client = AsyncMock()
+        handler._http_client.post = AsyncMock(side_effect=RuntimeError("oops"))
+
+        # Should not raise
+        await handler._send_chat_action(12345)
+
+    async def test_handle_update_failure_logs_error_to_history(
+        self, mock_settings, mock_executor,
+    ):
+        """Executor failure should send error and log to history."""
+        handler = WebhookHandler(mock_settings, mock_executor)
+        handler._http_client = AsyncMock()
+        handler._http_client.post = AsyncMock(return_value=MagicMock(status_code=200))
+        handler._chat_history = MagicMock()
+
+        mock_executor.execute = AsyncMock(
+            return_value=ExecutionResult(success=False, output="", error="Boom"),
+        )
+
+        await handler.handle_update(
+            TelegramUpdate(
+                update_id=901,
+                message={
+                    "from": {"id": 12345, "username": "testuser"},
+                    "chat": {"id": 12345},
+                    "text": "hi",
+                },
+            )
+        )
+
+        # Should have logged an [Error] entry to chat history
+        assistant_calls = [
+            c for c in handler._chat_history.save_message.call_args_list
+            if c.kwargs.get("sender") == "assistant"
+        ]
+        assert any("[Error]" in c.kwargs.get("message", "") for c in assistant_calls)
+
     async def test_current_time_uses_xml_tag(self, mock_settings, mock_executor):
         """Prompt should use <current-time> XML tag instead of bracket notation."""
         handler = WebhookHandler(mock_settings, mock_executor)
